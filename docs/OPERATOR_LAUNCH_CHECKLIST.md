@@ -28,7 +28,7 @@ relayer operators.
 - Public relayer listeners expose `haqq.HaqqRelayer.CreateStream` and the
   block-engine-compatible interest filter RPCs on the assigned endpoint.
 - Optional revshare address metadata is accepted when provided; partner payouts
-  are handled through monthly remittance.
+  are paid in SOL daily.
 - Ingress readiness returns `unavailable` until simulator/backrun intake is
   ready to receive packets.
 

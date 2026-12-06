@@ -44,7 +44,7 @@ filter APIs.
    ```
 
    `REVSHARE_ADDRESS=<your-solana-wallet-pubkey>` is optional. Partner payouts
-   are handled through the monthly remittance process.
+   are paid in SOL daily.
 
 5. Open firewall ports:
 

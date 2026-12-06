@@ -1,0 +1,14 @@
+HAQQ Partner Relayer
+
+This repository is derived from the Jito Foundation Transaction Relayer:
+https://github.com/jito-foundation/jito-relayer
+
+HAQQ has modified the upstream relayer to support partner-txn-router onboarding,
+vendored HAQQ/Jito-compatible protos, optional revshare metadata, and public
+operator configuration.
+
+This fork updates the relayer to the Agave 4.4.2 crates and adds support for
+Solana v1 transactions (SIMD-0385).
+
+The upstream Jito Relayer is licensed under Apache-2.0. This repository keeps
+the Apache-2.0 license.

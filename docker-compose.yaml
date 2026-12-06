@@ -1,0 +1,21 @@
+version: "3.8"
+services:
+  transaction_relayer:
+    image: ${ORG:-haqq}/haqq-partner-relayer:${TAG:-local}
+    container_name: haqq-partner-relayer
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: haqq-partner-relayer
+    env_file:
+      - ./config/partner-router.env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - KEYPAIR_PATH=/etc/solana/id.json
+      - SIGNING_KEY_PEM_PATH=/etc/keys/signing-private.pem
+      - VERIFYING_KEY_PEM_PATH=/etc/keys/signing-public.pem
+    restart: on-failure
+    network_mode: host
+    volumes:
+      - ./config/keys:/etc/keys:ro
+      - ./config/solana:/etc/solana:ro

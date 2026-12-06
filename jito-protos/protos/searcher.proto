@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+import "bundle.proto";
+import "google/protobuf/empty.proto";
+import "packet.proto";
+import "shared.proto";
+
+package searcher;
+
+service SearcherService {
+  rpc SendBundle (SendBundleRequest) returns (SendBundleResponse) {}
+  rpc SubscribeBundleResults (SubscribeBundleResultsRequest) returns (stream bundle.BundleResult) {}
+  rpc GetTipAccounts (GetTipAccountsRequest) returns (GetTipAccountsResponse) {}
+  rpc GetConnectedLeaders (ConnectedLeadersRequest) returns (ConnectedLeadersResponse) {}
+  rpc GetNextScheduledLeader (NextScheduledLeaderRequest) returns (NextScheduledLeaderResponse) {}
+  rpc SendTransaction (SendTransactionRequest) returns (SendTransactionResponse) {}
+}
+
+message SendTransactionRequest {
+  packet.Packet transaction = 1;
+}
+
+message SendTransactionResponse {
+  string signature = 1;
+}
+
+message SendBundleRequest {
+  bundle.Bundle bundle = 1;
+  repeated string regions = 2;
+}
+
+message SendBundleResponse {
+  string uuid = 1;
+}
+
+message SubscribeBundleResultsRequest {}
+
+message GetTipAccountsRequest {}
+
+message GetTipAccountsResponse {
+  repeated string accounts = 1;
+}
+
+message SlotList {
+  repeated uint64 slots = 1;
+}
+
+message ConnectedLeadersResponse {
+  map<string, SlotList> connected_validators = 1;
+}
+
+message ConnectedLeadersRequest {}
+
+message NextScheduledLeaderRequest {
+  repeated string regions = 1;
+}
+
+message NextScheduledLeaderResponse {
+  uint64 current_slot = 1;
+  uint64 next_leader_slot = 2;
+  string next_leader_identity = 3;
+  string next_leader_region = 4;
+}
+
+message AccountBalance {
+  int64 balance = 1;
+  uint64 slot = 2;
+}
+
+message AccountsBalanceResult {
+  map<string, AccountBalance> balances = 1;
+}
+
+message GetRegionsRequest {}
+
+message GetRegionsResponse {
+  repeated string regions = 1;
+}
+
+service SearcherServiceExt {
+  rpc GetRegions (GetRegionsRequest) returns (GetRegionsResponse) {}
+  rpc GetTipFloor (google.protobuf.Empty) returns (TipFloor) {}
+  rpc GetTipFloorAccounts (TipFloorAccountsRequest) returns (TipFloorAccounts) {}
+  rpc GetAllTips (google.protobuf.Empty) returns (GetAllTipsResponse) {}
+}
+
+message TipFloorAccountsRequest {
+  repeated string accounts = 1;
+}
+
+message TipFloorAccounts {
+  map<string, TipFloor> tips = 1;
+}
+
+message TipFloor {
+  double landed_tips_25th_percentile = 1;
+  double landed_tips_50th_percentile = 2;
+  double landed_tips_75th_percentile = 3;
+  double landed_tips_95th_percentile = 4;
+  double landed_tips_99th_percentile = 5;
+  double ema_landed_tips_50th_percentile = 6;
+  string time = 7;
+}
+
+message GetAllTipsResponse {
+  map<string, double> tips = 1;
+}

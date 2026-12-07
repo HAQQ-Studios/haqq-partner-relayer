@@ -60,19 +60,19 @@ The relayer opens outbound connections to `PARTNER_ROUTER_URL` and `RPC_SERVERS`
 
 ### 4. Start the relayer
 
-**Option A — Prebuilt release tarball + systemd (recommended)**
+**Option A — systemd (recommended)**
 
-Make sure the service user exists (the unit defaults to `User=solana` / `Group=solana`; edit the unit file if your host uses a different user):
+Building needs Rust via [rustup](https://rustup.rs) (the pinned `1.98.1` toolchain installs automatically) and `sudo apt install -y protobuf-compiler clang cmake make pkg-config libssl-dev libudev-dev`. Make sure the service user exists (the unit defaults to `User=solana` / `Group=solana`; edit the unit file if your host uses a different user):
 
 ```shell
+make build
 sudo install -d -m 0750 /etc/haqq-partner-relayer/keys /etc/haqq-partner-relayer/solana
 sudo install -m 0600 config/partner-router.env /etc/haqq-partner-relayer/partner-router.env
 sudo install -m 0600 config/solana/id.json /etc/haqq-partner-relayer/solana/id.json
 sudo install -m 0600 config/keys/signing-private.pem /etc/haqq-partner-relayer/keys/signing-private.pem
 sudo install -m 0644 config/keys/signing-public.pem /etc/haqq-partner-relayer/keys/signing-public.pem
 sudo chown -R solana:solana /etc/haqq-partner-relayer
-# Use bin/haqq-partner-relayer-agave from the release tarball (or target/release/... if built from source)
-sudo install -m 0755 bin/haqq-partner-relayer-agave /usr/local/bin/
+sudo install -m 0755 target/release/haqq-partner-relayer-agave /usr/local/bin/
 sudo install -m 0644 packaging/systemd/haqq-partner-relayer-agave.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now haqq-partner-relayer-agave
@@ -84,7 +84,7 @@ sudo systemctl enable --now haqq-partner-relayer-agave
 docker compose up -d --build
 ```
 
-**Option C — From source** (requires Rust `1.98.1`, `protoc`, `clang`, `cmake`, `libssl-dev`, `libudev-dev`)
+**Option C — Foreground, for a quick test** (same build requirements as Option A)
 
 ```shell
 make build

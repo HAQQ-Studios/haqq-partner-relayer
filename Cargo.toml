@@ -3,26 +3,23 @@ members = [
     "block_engine",
     "core",
     "jito-protos",
-    #    "packet_blaster", // TODO (LB): fix
     "relayer",
     "rpc",
     "transaction-relayer",
-    "web"
+    "web",
 ]
-resolver = "1"
+resolver = "2"
 
 [workspace.package]
 version = "0.4.2"
 authors = ["HAQQ", "Jito Network <support@jito.network>"]
-repository = "https://github.com/HAQQ-Studios/haqq-partner-relayer"
-homepage = "https://github.com/HAQQ-Studios/haqq-partner-relayer"
+repository = "https://github.com/HAQQ-Studios/haqq-partner-relayer-agave"
+homepage = "https://github.com/HAQQ-Studios/haqq-partner-relayer-agave"
 license = "Apache-2.0"
 edition = "2021"
 
 [workspace.dependencies]
 axum = "0.5.17"
-bincode = "1.3.3"
-bytes = "1.4.0"
 cached = "0.42.0"
 chrono = "0.4.24"
 clap = { version = "4", features = ["derive", "env"] }
@@ -30,10 +27,8 @@ crossbeam-channel = "0.5.8"
 dashmap = "5.4.0"
 ed25519-dalek = "2.2"
 env_logger = "0.9"
-futures-util = "0.3"
 histogram = "0.6.9"
 hostname = "0.3"
-itertools = "0.10.5"
 jito-block-engine = { path = "block_engine", version = "=0.4.2" }
 jito-core = { path = "core", version = "=0.4.2" }
 jito-protos = { path = "jito-protos", version = "=0.4.2" }
@@ -42,27 +37,21 @@ jito-relayer-web = { path = "web", version = "=0.4.2" }
 jito-rpc = { path = "rpc", version = "=0.4.2" }
 jwt = { version = "0.16.0", features = ["openssl"] }
 keyed_priority_queue = "0.4.1"
-lazy_static = "1.4.0"
 log = "0.4.17"
-once_cell = "1"
 openssl = "0.10.51"
 prost = "0.12.1"
 prost-types = "0.12.1"
 protobuf-src = "1.1.0"
-quinn = "0.9"
 rand = "0.9.4"
 rayon = "1.7.0"
-rustls = { version = "0.20", features = ["dangerous_configuration"] }
 serde = { version = "1.0.160", features = ["derive"] }
-serde_json = "1.0.96"
 serde_yaml = "0.9.32"
-sha2 = "0.10.6"
 solana-address-lookup-table-interface = { version = "4.0.0", features = ["bincode", "bytemuck"] }
 solana-client = "=4.4.2"
 solana-clock = "4.0.0"
 solana-commitment-config = "3.1.1"
 solana-connection-cache = { version = "=4.4.2", features = ["agave-unstable-api"] }
-solana-hash = "4.6.0"
+solana-hash = { version = "4.6.0", features = ["atomic"] }
 solana-instruction = "4.0.0"
 solana-keypair = "4.0.0"
 solana-message = "5.0.0"
@@ -76,7 +65,7 @@ solana-signer = "4.0.0"
 solana-streamer = { version = "=4.4.2", features = ["agave-unstable-api"] }
 solana-transaction = { version = "5.0.0", features = ["wincode"] }
 thiserror = "1.0.40"
-tikv-jemallocator = { version = "0.6", features = ["profiling"] }
+tikv-jemallocator = "0.6"
 tokio = { version = "1.29.1", features = ["full"] }
 tokio-stream = "0.1.12"
 tokio-util = "0.7.19"
@@ -86,9 +75,4 @@ tower = { version = "0.4.1", features = ["limit"] }
 wincode = "0.6.1"
 
 [profile.release]
-# thin has minimal overhead vs none (default): https://blog.llvm.org/2016/06/thinlto-scalable-and-incremental-lto.html
 lto = "thin"
-
-# enable debug symbols for profiling the heap using jeprof
-# example: jeprof --web target/release/haqq-partner-relayer jeprof.3085546.9823.i24.heap
-#debug = true

@@ -1,4 +1,4 @@
-//! The `fetch_stage` batches input from a UDP socket and sends it to a channel.
+//! Marks QUIC `tpu_forward` packet batches as forwarded and merges them into the TPU channel.
 
 use std::{
     sync::{
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{RecvError, RecvTimeoutError, SendError};
+use crossbeam_channel::{RecvTimeoutError, SendError};
 use solana_metrics::{datapoint_error, datapoint_info};
 use solana_perf::packet::{PacketBatch, PacketFlags, PacketRefMut};
 use solana_streamer::streamer::{PacketBatchReceiver, PacketBatchSender};
@@ -20,14 +20,12 @@ pub enum FetchStageError {
     Send(#[from] SendError<PacketBatch>),
     #[error("recv timeout: {0}")]
     RecvTimeout(#[from] RecvTimeoutError),
-    #[error("recv error: {0}")]
-    Recv(#[from] RecvError),
 }
 
 pub type FetchStageResult<T> = Result<T, FetchStageError>;
 
 pub struct FetchStage {
-    thread_hdls: Vec<JoinHandle<()>>,
+    thread_hdl: JoinHandle<()>,
 }
 
 impl FetchStage {
@@ -85,7 +83,7 @@ impl FetchStage {
             .unwrap();
 
         Self {
-            thread_hdls: vec![fwd_thread_hdl],
+            thread_hdl: fwd_thread_hdl,
         }
     }
 
@@ -98,7 +96,7 @@ impl FetchStage {
             packet.meta_mut().flags |= PacketFlags::FORWARDED;
         };
 
-        let mut packet_batch = tpu_forwards_receiver.recv()?;
+        let mut packet_batch = tpu_forwards_receiver.recv_timeout(Duration::from_millis(100))?;
         let mut num_packets = packet_batch.len();
         packet_batch.iter_mut().for_each(mark_forwarded);
 
@@ -123,9 +121,6 @@ impl FetchStage {
     }
 
     pub fn join(self) -> thread::Result<()> {
-        for thread_hdl in self.thread_hdls {
-            thread_hdl.join()?;
-        }
-        Ok(())
+        self.thread_hdl.join()
     }
 }

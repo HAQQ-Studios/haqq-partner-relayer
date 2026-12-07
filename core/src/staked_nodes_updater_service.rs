@@ -31,24 +31,25 @@ impl StakedNodesUpdaterService {
         let thread_hdl = Builder::new()
             .name("staked_nodes_updater_thread".to_string())
             .spawn(move || {
-                let mut last_stakes = Instant::now();
+                let mut last_stakes: Option<Instant> = None;
                 while !exit.load(Ordering::Relaxed) {
-                    let mut stake_map = Arc::new(HashMap::new());
-                    match Self::try_refresh_pk_to_stake(
-                        &mut last_stakes,
-                        &mut stake_map,
-                        &rpc_load_balancer,
-                    ) {
-                        Ok(true) => {
+                    match Self::try_refresh_pk_to_stake(&mut last_stakes, &rpc_load_balancer) {
+                        Ok(Some(stake_map)) => {
                             let shared =
                                 StakedNodes::new(stake_map, staked_nodes_overrides.clone());
                             *shared_staked_nodes.write().unwrap() = shared;
                         }
+                        Ok(None) => {}
                         Err(err) => {
-                            warn!("Failed to refresh pk to stake map! Error: {:?}", err);
-                            sleep(PK_TO_STAKE_REFRESH_DURATION);
+                            warn!(
+                                "Failed to refresh pk to stake map! Error: {}",
+                                crate::sanitize_error_message(&err.to_string())
+                            );
+                            let deadline = Instant::now() + PK_TO_STAKE_REFRESH_DURATION;
+                            while !exit.load(Ordering::Relaxed) && Instant::now() < deadline {
+                                sleep(Duration::from_millis(100));
+                            }
                         }
-                        _ => {}
                     }
                 }
             })
@@ -58,33 +59,32 @@ impl StakedNodesUpdaterService {
     }
 
     fn try_refresh_pk_to_stake(
-        last_stakes: &mut Instant,
-        pubkey_stake_map: &mut Arc<HashMap<Pubkey, u64>>,
+        last_stakes: &mut Option<Instant>,
         rpc_load_balancer: &Arc<LoadBalancer>,
-    ) -> client_error::Result<bool> {
-        if last_stakes.elapsed() > PK_TO_STAKE_REFRESH_DURATION {
+    ) -> client_error::Result<Option<Arc<HashMap<Pubkey, u64>>>> {
+        let should_refresh =
+            last_stakes.map_or(true, |last| last.elapsed() >= PK_TO_STAKE_REFRESH_DURATION);
+        if should_refresh {
             let client = rpc_load_balancer.rpc_client();
             let vote_accounts = client.get_vote_accounts()?;
 
-            *pubkey_stake_map = Arc::new(
-                vote_accounts
-                    .current
-                    .iter()
-                    .chain(vote_accounts.delinquent.iter())
-                    .filter_map(|vote_account| {
-                        Some((
-                            Pubkey::from_str(&vote_account.node_pubkey).ok()?,
-                            vote_account.activated_stake,
-                        ))
-                    })
-                    .collect(),
-            );
+            let mut map: HashMap<Pubkey, u64> = HashMap::new();
+            for vote_account in vote_accounts
+                .current
+                .iter()
+                .chain(vote_accounts.delinquent.iter())
+            {
+                if let Ok(node_pubkey) = Pubkey::from_str(&vote_account.node_pubkey) {
+                    let entry = map.entry(node_pubkey).or_insert(0);
+                    *entry = entry.saturating_add(vote_account.activated_stake);
+                }
+            }
 
-            *last_stakes = Instant::now();
-            Ok(true)
+            *last_stakes = Some(Instant::now());
+            Ok(Some(Arc::new(map)))
         } else {
-            sleep(Duration::from_secs(1));
-            Ok(false)
+            sleep(Duration::from_millis(100));
+            Ok(None)
         }
     }
 

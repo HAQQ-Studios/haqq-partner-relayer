@@ -17,128 +17,148 @@ use tokio::sync::mpsc::error::TrySendError;
 
 pub const BLOCK_ENGINE_FORWARDER_QUEUE_CAPACITY: usize = 5_000;
 
-/// Forwards packets to the Block Engine handler thread.
-/// Delays transactions for packet_delay_ms before forwarding them to the validator.
 pub fn start_forward_and_delay_thread(
     verified_receiver: Receiver<BankingPacketBatch>,
     delay_packet_sender: Sender<RelayerPacketBatches>,
     packet_delay_ms: u32,
     block_engine_sender: tokio::sync::mpsc::Sender<BlockEnginePackets>,
-    num_threads: u64,
     disable_mempool: bool,
     exit: &Arc<AtomicBool>,
-) -> Vec<JoinHandle<()>> {
-    const SLEEP_DURATION: Duration = Duration::from_millis(5);
+) -> JoinHandle<()> {
+    const MAX_IDLE_RECV_TIMEOUT: Duration = Duration::from_millis(5);
     let packet_delay = Duration::from_millis(packet_delay_ms as u64);
+    let exit = exit.clone();
 
-    (0..num_threads)
-        .map(|thread_id| {
-            let verified_receiver = verified_receiver.clone();
-            let delay_packet_sender = delay_packet_sender.clone();
-            let block_engine_sender = block_engine_sender.clone();
+    Builder::new()
+        .name("forwarder_thread".to_string())
+        .spawn(move || {
+            let mut buffered_packet_batches: VecDeque<RelayerPacketBatches> =
+                VecDeque::with_capacity(100_000);
 
-            let exit = exit.clone();
-            Builder::new()
-                .name(format!("forwarder_thread_{thread_id}"))
-                .spawn(move || {
-                    let mut buffered_packet_batches: VecDeque<RelayerPacketBatches> =
-                        VecDeque::with_capacity(100_000);
+            let metrics_interval = Duration::from_secs(1);
+            let be_capacity = block_engine_sender.max_capacity();
+            let mut forwarder_metrics = ForwarderMetrics::new(
+                buffered_packet_batches.capacity(),
+                verified_receiver.capacity().unwrap_or_default(),
+                be_capacity,
+            );
+            let mut last_metrics_upload = Instant::now();
 
-                    let metrics_interval = Duration::from_secs(1);
-                    let mut forwarder_metrics = ForwarderMetrics::new(
+            while !exit.load(Ordering::Relaxed) {
+                if last_metrics_upload.elapsed() >= metrics_interval {
+                    forwarder_metrics.report(0, packet_delay_ms);
+
+                    forwarder_metrics = ForwarderMetrics::new(
                         buffered_packet_batches.capacity(),
-                        verified_receiver.capacity().unwrap_or_default(), // TODO (LB): unbounded channel now, remove metric
-                        block_engine_sender.capacity(),
+                        verified_receiver.capacity().unwrap_or_default(),
+                        be_capacity,
                     );
-                    let mut last_metrics_upload = Instant::now();
+                    last_metrics_upload = Instant::now();
+                }
 
-                    while !exit.load(Ordering::Relaxed) {
-                        if last_metrics_upload.elapsed() >= metrics_interval {
-                            forwarder_metrics.report(thread_id, packet_delay_ms);
+                // Wake when the oldest batch matures (capped for exit/metrics responsiveness).
+                let recv_timeout = buffered_packet_batches
+                    .front()
+                    .map(|front| {
+                        packet_delay
+                            .saturating_sub(front.stamp.elapsed())
+                            .min(MAX_IDLE_RECV_TIMEOUT)
+                    })
+                    .unwrap_or(MAX_IDLE_RECV_TIMEOUT);
 
-                            forwarder_metrics = ForwarderMetrics::new(
-                                buffered_packet_batches.capacity(),
-                                verified_receiver.capacity().unwrap_or_default(), // TODO (LB): unbounded channel now, remove metric
-                                block_engine_sender.capacity(),
-                            );
-                            last_metrics_upload = Instant::now();
-                        }
+                match verified_receiver.recv_timeout(recv_timeout) {
+                    Ok(banking_packet_batch) => {
+                        let instant = Instant::now();
+                        let system_time = SystemTime::now();
+                        let num_packets = banking_packet_batch
+                            .iter()
+                            .map(|b| b.len() as u64)
+                            .sum::<u64>();
+                        forwarder_metrics.num_batches_received += 1;
+                        forwarder_metrics.num_packets_received += num_packets;
 
-                        match verified_receiver.recv_timeout(SLEEP_DURATION) {
-                            Ok(banking_packet_batch) => {
-                                let instant = Instant::now();
-                                let system_time = SystemTime::now();
-                                let num_packets = banking_packet_batch
-                                    .iter()
-                                    .map(|b| b.len() as u64)
-                                    .sum::<u64>();
-                                forwarder_metrics.num_batches_received += 1;
-                                forwarder_metrics.num_packets_received += num_packets;
-
-                                // try_send because the block engine receiver only drains when it's connected
-                                // and we don't want to OOM on packet_receiver
-                                if !disable_mempool {
-                                    match block_engine_sender.try_send(BlockEnginePackets {
-                                        banking_packet_batch: banking_packet_batch.clone(),
-                                        stamp: system_time,
-                                        expiration: packet_delay_ms,
-                                    }) {
-                                        Ok(_) => {
-                                            forwarder_metrics.num_be_packets_forwarded +=
-                                                num_packets;
-                                        }
-                                        Err(TrySendError::Closed(_)) => {
-                                            panic!(
-                                                "error sending packet batch to block engine handler"
-                                            );
-                                        }
-                                        Err(TrySendError::Full(_)) => {
-                                            // block engine most likely not connected
-                                            forwarder_metrics.num_be_packets_dropped += num_packets;
-                                            forwarder_metrics.num_be_sender_full += 1;
-                                        }
-                                    }
+                        // try_send because the block engine receiver only drains when it's connected
+                        // and we don't want to OOM on packet_receiver
+                        if !disable_mempool {
+                            match block_engine_sender.try_send(BlockEnginePackets {
+                                banking_packet_batch: banking_packet_batch.clone(),
+                                stamp: system_time,
+                                expiration: packet_delay_ms,
+                            }) {
+                                Ok(_) => {
+                                    forwarder_metrics.num_be_packets_forwarded += num_packets;
                                 }
-                                buffered_packet_batches.push_back(RelayerPacketBatches {
-                                    stamp: instant,
-                                    banking_packet_batch,
-                                });
-                            }
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Err(RecvTimeoutError::Disconnected) => {
-                                panic!("packet receiver disconnected");
+                                Err(TrySendError::Closed(_)) => {
+                                    if exit.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    panic!("error sending packet batch to block engine handler");
+                                }
+                                Err(TrySendError::Full(_)) => {
+                                    // block engine most likely not connected
+                                    forwarder_metrics.num_be_packets_dropped += num_packets;
+                                    forwarder_metrics.num_be_sender_full += 1;
+                                }
                             }
                         }
-
-                        while let Some(packet_batches) = buffered_packet_batches.front() {
-                            if packet_batches.stamp.elapsed() < packet_delay {
-                                break;
-                            }
-                            let batch = buffered_packet_batches.pop_front().unwrap();
-
-                            let num_packets = batch
-                                .banking_packet_batch
-                                .iter()
-                                .map(|b| b.len() as u64)
-                                .sum::<u64>();
-
-                            forwarder_metrics.num_relayer_packets_forwarded += num_packets;
-                            delay_packet_sender
-                                .send(batch)
-                                .expect("exiting forwarding delayed packets");
-                        }
-
-                        forwarder_metrics.update_queue_lengths(
-                            buffered_packet_batches.len(),
-                            buffered_packet_batches.capacity(),
-                            verified_receiver.len(),
-                            BLOCK_ENGINE_FORWARDER_QUEUE_CAPACITY - block_engine_sender.capacity(),
-                        );
+                        buffered_packet_batches.push_back(RelayerPacketBatches {
+                            stamp: instant,
+                            banking_packet_batch,
+                        });
                     }
-                })
-                .unwrap()
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if exit.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        panic!("packet receiver disconnected");
+                    }
+                }
+
+                while let Some(packet_batches) = buffered_packet_batches.front() {
+                    if packet_batches.stamp.elapsed() < packet_delay {
+                        break;
+                    }
+                    let batch = buffered_packet_batches.pop_front().unwrap();
+
+                    let num_packets = batch
+                        .banking_packet_batch
+                        .iter()
+                        .map(|b| b.len() as u64)
+                        .sum::<u64>();
+
+                    match delay_packet_sender.try_send(batch) {
+                        Ok(()) => {
+                            forwarder_metrics.num_relayer_packets_forwarded += num_packets;
+                        }
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            forwarder_metrics.num_relayer_packets_dropped += num_packets;
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(e)) => {
+                            if exit.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            panic!(
+                                "exiting forwarding delayed packets: disconnected ({} batches)",
+                                e.banking_packet_batch.len()
+                            );
+                        }
+                    }
+                }
+
+                forwarder_metrics.update_queue_lengths(
+                    buffered_packet_batches.len(),
+                    buffered_packet_batches.capacity(),
+                    verified_receiver.len(),
+                    if disable_mempool {
+                        0
+                    } else {
+                        be_capacity.saturating_sub(block_engine_sender.capacity())
+                    },
+                );
+            }
         })
-        .collect()
+        .unwrap()
 }
 
 struct ForwarderMetrics {
@@ -150,6 +170,7 @@ struct ForwarderMetrics {
     pub num_be_sender_full: u64,
 
     pub num_relayer_packets_forwarded: u64,
+    pub num_relayer_packets_dropped: u64,
 
     // high water mark on queue lengths
     pub buffered_packet_batches_max_len: usize,
@@ -173,6 +194,7 @@ impl ForwarderMetrics {
             num_be_packets_dropped: 0,
             num_be_sender_full: 0,
             num_relayer_packets_forwarded: 0,
+            num_relayer_packets_dropped: 0,
             buffered_packet_batches_max_len: 0,
             buffered_packet_batches_capacity,
             verified_receiver_max_len: 0,
@@ -225,6 +247,11 @@ impl ForwarderMetrics {
                 self.num_relayer_packets_forwarded,
                 i64
             ),
+            (
+                "num_relayer_packets_dropped",
+                self.num_relayer_packets_dropped,
+                i64
+            ),
             // Channel stats
             (
                 "buffered_packet_batches_len",
@@ -253,5 +280,48 @@ impl ForwarderMetrics {
                 i64
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_forwarder_immediate_router_and_30ms_validator_delay() {
+        let (verified_tx, verified_rx) = crossbeam_channel::unbounded();
+        let (delay_tx, delay_rx) = crossbeam_channel::bounded(16);
+        let (be_tx, mut be_rx) = tokio::sync::mpsc::channel(16);
+        let exit = Arc::new(AtomicBool::new(false));
+
+        let thread = start_forward_and_delay_thread(verified_rx, delay_tx, 30, be_tx, false, &exit);
+
+        let sent_at = Instant::now();
+        verified_tx.send(Arc::new(Vec::new())).unwrap();
+
+        let be_packets = be_rx.blocking_recv().expect("router receives immediately");
+        let router_elapsed = sent_at.elapsed();
+        assert_eq!(be_packets.expiration, 30);
+        assert!(
+            router_elapsed < Duration::from_millis(20),
+            "expected immediate router delivery, got {router_elapsed:?}"
+        );
+
+        let _delayed = delay_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("validator receives after delay");
+        let validator_elapsed = sent_at.elapsed();
+        assert!(
+            validator_elapsed >= Duration::from_millis(29),
+            "released too early: {validator_elapsed:?}"
+        );
+        assert!(
+            validator_elapsed < Duration::from_millis(45),
+            "excessive release jitter: {validator_elapsed:?}"
+        );
+
+        exit.store(true, Ordering::Relaxed);
+        drop(verified_tx);
+        thread.join().expect("clean shutdown without panic");
     }
 }

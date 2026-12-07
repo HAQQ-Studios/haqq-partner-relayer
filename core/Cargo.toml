@@ -19,7 +19,6 @@ solana-client = { workspace = true }
 solana-keypair = { workspace = true }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }
-solana-packet = { workspace = true }
 solana-perf = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-streamer = { workspace = true }
@@ -32,5 +31,6 @@ wincode = { workspace = true }
 solana-connection-cache = { workspace = true }
 solana-hash = { workspace = true }
 solana-instruction = { workspace = true }
+solana-packet = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }

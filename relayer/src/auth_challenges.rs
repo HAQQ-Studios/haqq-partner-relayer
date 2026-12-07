@@ -2,20 +2,16 @@ use std::{cmp::Reverse, net::IpAddr, sync::Arc};
 
 use chrono::{NaiveDateTime, Utc};
 use keyed_priority_queue::KeyedPriorityQueue;
+use solana_pubkey::Pubkey;
 use tokio::sync::Mutex;
-
-use crate::auth_interceptor::Claims;
 
 #[derive(Clone)]
 pub(crate) struct AuthChallenge {
-    /// The randomly generated clients are expected to sign.
+    /// The randomly generated string clients are expected to sign.
     pub(crate) challenge: String,
 
-    /// What the access token will be encoded with upon issuance.
-    pub(crate) access_claims: Claims,
-
-    /// What the refresh token will be encoded with upon issuance.
-    pub(crate) refresh_claims: Claims,
+    /// Validator pubkey bound to this challenge.
+    pub(crate) client_pubkey: Pubkey,
 
     /// Challenges must have expirations.
     pub(crate) expires_at_utc: NaiveDateTime,
@@ -80,5 +76,24 @@ impl AuthChallenges {
     pub(crate) async fn remove(&self, ip: &IpAddr) {
         let mut inner = self.0.lock().await;
         let _ = inner.remove(ip);
+    }
+
+    /// Atomically removes and confirms an unexpired challenge matching `expected_challenge` and `expected_pubkey` for `ip`.
+    pub(crate) async fn take_matching(
+        &self,
+        ip: &IpAddr,
+        expected_challenge: &str,
+        expected_pubkey: &Pubkey,
+    ) -> bool {
+        let mut inner = self.0.lock().await;
+        let matches = inner.get_priority(ip).is_some_and(|entry| {
+            !entry.0.is_expired()
+                && entry.0.challenge == expected_challenge
+                && entry.0.client_pubkey == *expected_pubkey
+        });
+        if matches {
+            let _ = inner.remove(ip);
+        }
+        matches
     }
 }

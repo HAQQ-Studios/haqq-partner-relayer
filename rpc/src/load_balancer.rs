@@ -3,12 +3,11 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    thread,
     thread::{sleep, Builder, JoinHandle},
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender};
 use dashmap::DashMap;
 use log::{error, info};
 use solana_client::{pubsub_client::PubsubClient, rpc_client::RpcClient};
@@ -16,12 +15,25 @@ use solana_clock::Slot;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_metrics::{datapoint_error, datapoint_info};
 
+fn redact_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default().to_string()
+}
+
+fn sanitize_error_message(msg: &str) -> String {
+    match msg.split_once(" for url (") {
+        Some((prefix, _)) => format!("{prefix} (url redacted)"),
+        None => msg.to_string(),
+    }
+}
+
 pub struct LoadBalancer {
     /// (ws_url, slot)
     server_to_slot: Arc<DashMap<String, Slot>>,
-    /// (rpc_url, client)
+    /// (ws_url, rpc_client)
     server_to_rpc_client: DashMap<String, Arc<RpcClient>>,
-    subscription_threads: Vec<JoinHandle<()>>,
+    _subscription_threads: Vec<JoinHandle<()>>,
 }
 
 impl LoadBalancer {
@@ -46,7 +58,11 @@ impl LoadBalancer {
                 },
             ));
             if let Err(e) = rpc_client.get_slot() {
-                error!("error warming up rpc: {rpc_url}. error: {e}");
+                let rpc_host = redact_host(rpc_url);
+                error!(
+                    "error warming up rpc: {rpc_host}. error: {}",
+                    sanitize_error_message(&e.to_string())
+                );
             }
             // store as ws instead of http so we can lookup by furthest ahead ws subscription
             (ws.clone(), rpc_client)
@@ -60,7 +76,7 @@ impl LoadBalancer {
             LoadBalancer {
                 server_to_slot,
                 server_to_rpc_client,
-                subscription_threads,
+                _subscription_threads: subscription_threads,
             },
             slot_receiver,
         )
@@ -77,11 +93,7 @@ impl LoadBalancer {
         servers
             .iter()
             .map(|(_, websocket_url)| {
-                let ws_url_no_token = websocket_url
-                    .split('/')
-                    .nth(2)
-                    .unwrap_or_default()
-                    .to_string();
+                let ws_url_no_token = redact_host(websocket_url);
                 let exit = exit.clone();
                 let websocket_url = websocket_url.clone();
                 let server_to_slot = server_to_slot.clone();
@@ -92,7 +104,7 @@ impl LoadBalancer {
                     .name(format!("load_balancer_subscription_thread-{ws_url_no_token}"))
                     .spawn(move || {
                         while !exit.load(Ordering::Relaxed) {
-                            info!("running slot_subscribe() with url: {websocket_url}");
+                            info!("running slot_subscribe() with url: {ws_url_no_token}");
                             let mut last_slot_update = Instant::now();
 
                             match PubsubClient::slot_subscribe(&websocket_url) {
@@ -114,9 +126,24 @@ impl LoadBalancer {
                                                 {
                                                     let old_slot = highest_slot.fetch_max(slot.slot, Ordering::Relaxed);
                                                     if slot.slot > old_slot {
-                                                        if let Err(e) = slot_sender.send(slot.slot)
-                                                        {
-                                                            error!("error sending slot: {e}");
+                                                        let mut disconnected = false;
+                                                        while !exit.load(Ordering::Relaxed) {
+                                                            match slot_sender.send_timeout(
+                                                                slot.slot,
+                                                                Duration::from_millis(100),
+                                                            ) {
+                                                                Ok(()) => break,
+                                                                Err(SendTimeoutError::Timeout(_)) => continue,
+                                                                Err(SendTimeoutError::Disconnected(_)) => {
+                                                                    if !exit.load(Ordering::Relaxed) {
+                                                                        error!("error sending slot: receiver disconnected");
+                                                                    }
+                                                                    disconnected = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                        if disconnected {
                                                             break;
                                                         }
                                                     }
@@ -144,12 +171,18 @@ impl LoadBalancer {
                                 }
                                 Err(e) => {
                                     error!(
-                                        "slot subscription error client: {ws_url_no_token}, error: {e:?}"
+                                        "slot subscription error ({ws_url_no_token}): {}",
+                                        sanitize_error_message(&e.to_string())
                                     );
                                 }
                             }
 
-                            sleep(Duration::from_secs(1));
+                            for _ in 0..10 {
+                                if exit.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                sleep(Duration::from_millis(100));
+                            }
                         }
                     })
                     .unwrap()
@@ -176,12 +209,5 @@ impl LoadBalancer {
             .unwrap();
         let (server, slot) = multi.pair();
         (server.to_string(), *slot)
-    }
-
-    pub fn join(self) -> thread::Result<()> {
-        for s in self.subscription_threads {
-            s.join()?;
-        }
-        Ok(())
     }
 }

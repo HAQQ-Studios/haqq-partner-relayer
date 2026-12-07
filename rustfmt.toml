@@ -1,4 +1,3 @@
-edition = "2018"  # required by rust-analyzer
-imports_granularity="Crate"
-format_code_in_doc_comments = true
+edition = "2021"
+imports_granularity = "Crate"
 group_imports = "StdExternalCrate"

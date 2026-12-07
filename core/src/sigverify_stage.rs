@@ -107,14 +107,21 @@ impl SigVerifyStage {
         let num_dups = deduper::dedup_packets_and_count_discards(deduper, &mut batches) as usize;
         stats.dedup_us += start.elapsed().as_micros() as u64;
 
-        let start = Instant::now();
-        ed25519_verify(
-            thread_pool,
-            &mut batches,
-            false,
-            num_packets.saturating_sub(num_dups),
-        );
-        stats.verify_us += start.elapsed().as_micros() as u64;
+        let remaining = num_packets.saturating_sub(num_dups);
+        if remaining > 0 {
+            let start = Instant::now();
+            ed25519_verify(thread_pool, &mut batches, false, remaining);
+            stats.verify_us += start.elapsed().as_micros() as u64;
+        }
+
+        batches.retain_mut(|batch| match batch {
+            PacketBatch::Bytes(b) => {
+                b.retain(|p| !p.meta().discard());
+                !b.is_empty()
+            }
+            PacketBatch::Single(p) => !p.meta().discard(),
+            PacketBatch::Pinned(b) => b.iter().any(|p| !p.meta().discard()),
+        });
 
         let num_valid = count_valid_packets(&batches);
         stats.num_batches += batches.len();

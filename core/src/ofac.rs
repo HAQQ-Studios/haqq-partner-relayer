@@ -5,7 +5,6 @@ use solana_message::AddressLookupTableAccount;
 use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
 
-/// Returns true if transaction is ofac-related, false if not
 pub fn is_tx_ofac_related(
     tx: &VersionedTransaction,
     ofac_addresses: &HashSet<Pubkey>,
@@ -15,7 +14,6 @@ pub fn is_tx_ofac_related(
         || is_ofac_address_in_lookup_table(tx, ofac_addresses, address_lookup_table_cache)
 }
 
-/// Returns true if an ofac address is in the static keys for an account
 fn is_ofac_address_in_static_keys(
     tx: &VersionedTransaction,
     ofac_addresses: &HashSet<Pubkey>,
@@ -26,7 +24,6 @@ fn is_ofac_address_in_static_keys(
         .any(|acc| ofac_addresses.contains(acc))
 }
 
-/// Returns true if an ofac address is in the dynamic keys (lookup table) for an account
 fn is_ofac_address_in_lookup_table(
     tx: &VersionedTransaction,
     ofac_addresses: &HashSet<Pubkey>,
@@ -34,6 +31,9 @@ fn is_ofac_address_in_lookup_table(
 ) -> bool {
     if let Some(lookup_tables) = tx.message.address_table_lookups() {
         for table in lookup_tables {
+            if ofac_addresses.contains(&table.account_key) {
+                return true;
+            }
             if let Some(lookup_info) = address_lookup_table_cache.get(&table.account_key) {
                 for idx in table
                     .writable_indexes

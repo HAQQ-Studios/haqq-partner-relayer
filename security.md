@@ -1,27 +1,21 @@
 # Security
 
-This repository is intended to be safe to publish and clone. Runtime keys,
-partner-router endpoints, API keys, and local `.env` files must not be
-committed.
-
-Before publishing a fork, run:
+Runtime keys, partner-router endpoints, API keys, and local `.env` files must
+never be committed. Before publishing or opening a PR, run:
 
 ```shell
 ./scripts/check-public-ready.sh
 ```
 
-For public partner-router deployments:
+Operational security guidelines:
 
-- Use TLS for internet-facing gRPC endpoints.
-- Allowlist relayer pubkeys server-side.
-- Rotate relayer identities by replacing `config/solana/id.json`.
-- Never reuse example or development keys in production.
-- Keep diagnostics ports private or behind access control.
+- Serve internet-facing gRPC endpoints over TLS (`https://`).
+- Allowlist relayer identity pubkeys server-side; rotate by replacing
+  `config/solana/id.json`.
+- Keep `GRPC_BIND_IP=127.0.0.1` when co-hosted, or firewall `GRPC_BIND_PORT` to
+  your validator IP only.
+- Keep `WEBSERVER_BIND_ADDR` on loopback or behind private access control.
 
-The upstream Jito Relayer bug bounty program is managed by Immunefi:
-https://immunefi.com/bug-bounty/jito/information/
-
-## Attribution
-
-This repository is derived from the upstream Jito Foundation relayer:
-https://github.com/jito-foundation/jito-relayer
+To report security issues in HAQQ's changes, contact the HAQQ engineering team
+directly. Upstream Jito Relayer security reports are handled via Jito's Immunefi
+program: https://immunefi.com/bug-bounty/jito/information/

@@ -405,7 +405,7 @@ pub struct RelayerImpl {
     seq: AtomicU64,
 
     subscription_sender: Sender<Subscription>,
-    threads: Vec<JoinHandle<()>>,
+    _event_loop_thread: JoinHandle<()>,
     health_state: Arc<RwLock<HealthState>>,
     packet_subscriptions: PacketSubscriptions,
 }
@@ -457,6 +457,8 @@ impl RelayerImpl {
                         forward_all,
                         heartbeat_tick_time,
                     );
+                    // Drop all open validator packet stream senders so tonic serve_with_shutdown exits promptly.
+                    packet_subscriptions.write().unwrap().clear();
                     warn!("RelayerImpl thread exited with result {res:?}")
                 })
                 .unwrap()
@@ -467,7 +469,7 @@ impl RelayerImpl {
             tpu_fwd_quic_ports,
             subscription_sender,
             public_ip,
-            threads: vec![thread],
+            _event_loop_thread: thread,
             health_state,
             packet_subscriptions,
             seq: AtomicU64::new(0),
@@ -506,6 +508,7 @@ impl RelayerImpl {
         );
 
         let mut slot_leaders = HashSet::new();
+        let mut heartbeat_count: u64 = 0;
 
         while !exit.load(Ordering::Relaxed) {
             crossbeam_channel::select! {
@@ -514,7 +517,7 @@ impl RelayerImpl {
 
                     Self::update_highest_slot(maybe_slot, &mut highest_slot, &mut relayer_metrics)?;
 
-                    let slots: Vec<_> = (highest_slot..highest_slot + slot_lookahead).collect();
+                    let slots: Vec<_> = (highest_slot..highest_slot.saturating_add(slot_lookahead)).collect();
                     slot_leaders = leader_schedule_cache.leaders_for_slots(&slots);
 
                     let _ = relayer_metrics.crossbeam_slot_receiver_processing_us.increment(start.elapsed().as_micros() as u64);
@@ -541,6 +544,7 @@ impl RelayerImpl {
                         HealthState::Healthy => {
                             Self::handle_heartbeat(
                                 packet_subscriptions,
+                                &mut heartbeat_count,
                                 &mut relayer_metrics,
                             )
                         },
@@ -584,11 +588,14 @@ impl RelayerImpl {
         subscriptions: &PacketSubscriptions,
         relayer_metrics: &mut RelayerMetrics,
     ) {
-        relayer_metrics.num_removed_connections += disconnected_pubkeys.len() as u64;
+        if disconnected_pubkeys.is_empty() {
+            return;
+        }
 
         let mut l_subscriptions = subscriptions.write().unwrap();
         for disconnected in disconnected_pubkeys {
             if let Some(sender) = l_subscriptions.remove(&disconnected) {
+                relayer_metrics.num_removed_connections += 1;
                 datapoint_info!(
                     "relayer_removed_subscription",
                     ("pubkey", disconnected.to_string(), String)
@@ -600,8 +607,10 @@ impl RelayerImpl {
 
     fn handle_heartbeat(
         subscriptions: &PacketSubscriptions,
+        heartbeat_count: &mut u64,
         relayer_metrics: &mut RelayerMetrics,
     ) -> Vec<Pubkey> {
+        let count = *heartbeat_count;
         let failed_pubkey_updates = subscriptions
             .read()
             .unwrap()
@@ -611,7 +620,7 @@ impl RelayerImpl {
                 match sender.try_send(Ok(SubscribePacketsResponse {
                     header: None,
                     msg: Some(subscribe_packets_response::Msg::Heartbeat(Heartbeat {
-                        count: relayer_metrics.num_heartbeats,
+                        count,
                     })),
                 })) {
                     Ok(_) => {}
@@ -625,6 +634,7 @@ impl RelayerImpl {
             })
             .collect();
 
+        *heartbeat_count = heartbeat_count.wrapping_add(1);
         relayer_metrics.num_heartbeats += 1;
 
         failed_pubkey_updates
@@ -646,6 +656,22 @@ impl RelayerImpl {
         let _ = relayer_metrics
             .packet_latencies_us
             .increment(packet_batches.stamp.elapsed().as_micros() as u64);
+
+        let l_subscriptions = subscriptions.read().unwrap();
+        let senders: Vec<(
+            &Pubkey,
+            &TokioSender<Result<SubscribePacketsResponse, Status>>,
+        )> = if forward_all {
+            l_subscriptions.iter().collect()
+        } else {
+            slot_leaders
+                .iter()
+                .filter_map(|pubkey| l_subscriptions.get(pubkey).map(|sender| (pubkey, sender)))
+                .collect()
+        };
+        if senders.is_empty() {
+            return Ok(Vec::new());
+        }
 
         // remove discards + check for OFAC before forwarding
         let packets: Vec<_> = packet_batches
@@ -673,36 +699,19 @@ impl RelayerImpl {
             .collect();
 
         let mut proto_packet_batches =
-            Vec::with_capacity(packets.len() / validator_packet_batch_size);
+            Vec::with_capacity(packets.len().div_ceil(validator_packet_batch_size));
         for packet_chunk in packets.chunks(validator_packet_batch_size) {
             proto_packet_batches.push(ProtoPacketBatch {
                 packets: packet_chunk.to_vec(),
             });
         }
 
-        let l_subscriptions = subscriptions.read().unwrap();
-
-        let senders = if forward_all {
-            l_subscriptions.iter().collect::<Vec<(
-                &Pubkey,
-                &TokioSender<Result<SubscribePacketsResponse, Status>>,
-            )>>()
-        } else {
-            slot_leaders
-                .iter()
-                .filter_map(|pubkey| l_subscriptions.get(pubkey).map(|sender| (pubkey, sender)))
-                .collect()
-        };
-
-        let mut failed_forwards = Vec::new();
+        let mut failed_forwards = HashSet::new();
         for batch in &proto_packet_batches {
-            // NOTE: this is important to avoid divide-by-0 inside the validator if packets
-            // get routed to sigverify under the assumption theres > 0 packets in the batch
-            if batch.packets.is_empty() {
-                continue;
-            }
-
             for (pubkey, sender) in &senders {
+                if failed_forwards.contains(*pubkey) {
+                    continue;
+                }
                 // try send because it's a bounded channel and we don't want to block if the channel is full
                 match sender.try_send(Ok(SubscribePacketsResponse {
                     header: Some(Header {
@@ -721,13 +730,12 @@ impl RelayerImpl {
                     }
                     Err(TrySendError::Closed(_)) => {
                         error!("channel is closed for pubkey: {:?}", pubkey);
-                        failed_forwards.push(**pubkey);
-                        continue;
+                        failed_forwards.insert(**pubkey);
                     }
                 }
             }
         }
-        Ok(failed_forwards)
+        Ok(failed_forwards.into_iter().collect())
     }
 
     fn handle_subscription(
@@ -766,26 +774,19 @@ impl RelayerImpl {
         highest_slot: &mut Slot,
         relayer_metrics: &mut RelayerMetrics,
     ) -> RelayerResult<()> {
-        *highest_slot = maybe_slot?;
+        *highest_slot = (*highest_slot).max(maybe_slot?);
         datapoint_info!("relayer-highest_slot", ("slot", *highest_slot as i64, i64));
         relayer_metrics.highest_slot = *highest_slot;
         Ok(())
     }
 
-    /// Prevent validators from authenticating if the relayer is unhealthy
+    /// Reject validator packet subscriptions while the relayer is unhealthy.
     fn check_health(health_state: &Arc<RwLock<HealthState>>) -> Result<(), Status> {
         if *health_state.read().unwrap() != HealthState::Healthy {
             Err(Status::internal("relayer is unhealthy"))
         } else {
             Ok(())
         }
-    }
-
-    pub fn join(self) -> thread::Result<()> {
-        for t in self.threads {
-            t.join()?;
-        }
-        Ok(())
     }
 }
 
@@ -826,11 +827,18 @@ impl Relayer for RelayerImpl {
 
         let (sender, receiver) = channel(RelayerImpl::SUBSCRIBER_QUEUE_CAPACITY);
         self.subscription_sender
-            .send(Subscription::ValidatorPacketSubscription {
+            .try_send(Subscription::ValidatorPacketSubscription {
                 pubkey: *pubkey,
                 sender,
             })
-            .map_err(|_| Status::internal("internal error adding subscription"))?;
+            .map_err(|err| match err {
+                crossbeam_channel::TrySendError::Full(_) => {
+                    Status::resource_exhausted("subscription queue is full")
+                }
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    Status::unavailable("relayer is shutting down")
+                }
+            })?;
         Ok(Response::new(ReceiverStream::new(receiver)))
     }
 }

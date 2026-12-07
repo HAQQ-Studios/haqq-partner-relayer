@@ -16,10 +16,10 @@ use log::debug;
 use serde::Serialize;
 use tower::{buffer::BufferLayer, limit::RateLimitLayer, ServiceBuilder};
 
-/// State object that exposes info inside relayer
 pub struct RelayerState {
     slot_health: Arc<RwLock<HealthState>>,
     is_connected_to_block_engine: Arc<AtomicBool>,
+    mempool_enabled: bool,
     relayer_handle: RelayerHandle,
 }
 
@@ -27,11 +27,13 @@ impl RelayerState {
     pub fn new(
         slot_health: Arc<RwLock<HealthState>>,
         is_connected_to_block_engine: &Arc<AtomicBool>,
+        mempool_enabled: bool,
         relayer_handle: RelayerHandle,
     ) -> RelayerState {
         RelayerState {
             slot_health,
             is_connected_to_block_engine: is_connected_to_block_engine.clone(),
+            mempool_enabled,
             relayer_handle,
         }
     }
@@ -44,33 +46,32 @@ pub struct RelayerStatus {
     validators_connected: Vec<String>,
 }
 
-/// Returns an axum router with endpoints to get status of relayer
 pub fn build_relayer_router(
     state: Arc<RelayerState>,
     max_buffered_request: usize,
     requests_per_second: u64,
 ) -> Router {
-    async fn homepage(Extension(_state): Extension<Arc<RelayerState>>) -> String {
-        "haqq partner relayer".to_string()
+    async fn homepage() -> &'static str {
+        "haqq partner relayer"
     }
 
-    /// Returns a simple string for relayer health
-    async fn get_health(Extension(state): Extension<Arc<RelayerState>>) -> String {
+    async fn get_health(
+        Extension(state): Extension<Arc<RelayerState>>,
+    ) -> (StatusCode, &'static str) {
         let slots_healthy = *state.slot_health.read().unwrap() == HealthState::Healthy;
-        let is_connected_to_block_engine =
-            state.is_connected_to_block_engine.load(Ordering::Relaxed);
+        let router_ok =
+            !state.mempool_enabled || state.is_connected_to_block_engine.load(Ordering::Relaxed);
 
-        let health = if slots_healthy && is_connected_to_block_engine {
-            "ok".to_string()
+        let (status, health) = if slots_healthy && router_ok {
+            (StatusCode::OK, "ok")
         } else {
-            "unhealthy".to_string()
+            (StatusCode::SERVICE_UNAVAILABLE, "unhealthy")
         };
 
         debug!("get_health: {}", health);
-        health
+        (status, health)
     }
 
-    /// Returns the status of different components inside the relayer
     async fn get_status(Extension(state): Extension<Arc<RelayerState>>) -> Json<RelayerStatus> {
         let status = RelayerStatus {
             slots_healthy: *state.slot_health.read().unwrap() == HealthState::Healthy,
@@ -110,16 +111,96 @@ pub fn build_relayer_router(
         .layer(Extension(state))
 }
 
-/// Starts the relayer webserver to serve HTTP requests against
-/// Note this is a blocking call, so call spawn in tokio
 pub async fn start_relayer_web_server(
     state: Arc<RelayerState>,
     addr: SocketAddr,
     max_buffered_request: usize,
     requests_per_second: u64,
+    exit: Arc<AtomicBool>,
 ) {
     let app = build_relayer_router(state, max_buffered_request, requests_per_second);
-    let _ = axum::Server::bind(&addr)
-        .serve(app.into_make_service())
-        .await;
+    match axum::Server::try_bind(&addr) {
+        Ok(builder) => {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let server_task = tokio::spawn(async move {
+                if let Err(err) = builder
+                    .serve(app.into_make_service())
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                {
+                    log::warn!("relayer web server exited with error: {err}");
+                }
+            });
+            while !exit.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = shutdown_tx.send(());
+            let abort_handle = server_task.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(500), server_task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
+        Err(err) => {
+            log::warn!("failed to bind relayer web server on {addr}: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_health_endpoint_status_codes() {
+        let slot_health = Arc::new(RwLock::new(HealthState::Unhealthy));
+        let is_connected = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(RelayerState::new(
+            slot_health.clone(),
+            &is_connected,
+            true,
+            RelayerHandle::new(&Arc::new(RwLock::new(std::collections::HashMap::new()))),
+        ));
+        let app = build_relayer_router(state, 16, 100);
+
+        let check = |router: Router| async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        };
+
+        assert_eq!(check(app.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        *slot_health.write().unwrap() = HealthState::Healthy;
+        assert_eq!(check(app.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        is_connected.store(true, Ordering::Relaxed);
+        assert_eq!(check(app).await, StatusCode::OK);
+
+        // When outbound router forwarding is disabled, healthy slots alone return 200 OK.
+        let offline_state = Arc::new(RelayerState::new(
+            slot_health,
+            &Arc::new(AtomicBool::new(false)),
+            false,
+            RelayerHandle::new(&Arc::new(RwLock::new(std::collections::HashMap::new()))),
+        ));
+        assert_eq!(
+            check(build_relayer_router(offline_state, 16, 100)).await,
+            StatusCode::OK
+        );
+    }
 }

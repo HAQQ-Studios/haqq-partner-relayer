@@ -38,16 +38,18 @@ impl HealthManager {
             manager_thread: Builder::new()
                 .name("health_manager".to_string())
                 .spawn(move || {
-                    let mut last_update = Instant::now();
+                    let mut last_update: Option<Instant> = None;
                     let mut slot_sender_max_len = 0usize;
                     let channel_len_tick = tick(Duration::from_secs(5));
-                    let check_and_metrics_tick = tick(missing_slot_unhealthy_threshold / 2);
+                    let check_interval = (missing_slot_unhealthy_threshold / 2)
+                        .clamp(Duration::from_millis(250), Duration::from_secs(1));
+                    let check_and_metrics_tick = tick(check_interval);
 
                     while !exit.load(Ordering::Relaxed) {
                         select! {
                             recv(check_and_metrics_tick) -> _ => {
                                 let new_health_state =
-                                    match last_update.elapsed() <= missing_slot_unhealthy_threshold {
+                                    match last_update.is_some_and(|t| t.elapsed() <= missing_slot_unhealthy_threshold) {
                                         true => HealthState::Healthy,
                                         false => HealthState::Unhealthy,
                                     };
@@ -58,15 +60,26 @@ impl HealthManager {
                                 );
                             }
                             recv(slot_receiver) -> maybe_slot => {
-                                // the slot channels close on shutdown
-                                let forwarded = maybe_slot.map(|slot| slot_sender.send(slot));
-                                if exit.load(Ordering::Relaxed) {
-                                    break;
+                                match maybe_slot {
+                                    Ok(slot) => {
+                                        last_update = Some(Instant::now());
+                                        *health_state.write().unwrap() = HealthState::Healthy;
+                                        if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                                            slot_sender.try_send(slot)
+                                        {
+                                            if exit.load(Ordering::Relaxed) {
+                                                break;
+                                            }
+                                            panic!("error forwarding slot, exiting");
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if exit.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        panic!("error receiving slot, exiting");
+                                    }
                                 }
-                                forwarded
-                                    .expect("error receiving slot, exiting")
-                                    .expect("error forwarding slot, exiting");
-                                last_update = Instant::now();
                             }
                             recv(channel_len_tick) -> _ => {
                                 datapoint_info!(
@@ -91,5 +104,45 @@ impl HealthManager {
 
     pub fn join(self) -> thread::Result<()> {
         self.manager_thread.join()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossbeam_channel::bounded;
+
+    use super::*;
+
+    #[test]
+    fn test_health_manager_transitions_and_nonblocking_slot_forward() {
+        let (in_tx, in_rx) = bounded(4);
+        let (out_tx, _out_rx) = bounded(1);
+        let exit = Arc::new(AtomicBool::new(false));
+        let hm = HealthManager::new(in_rx, out_tx, Duration::from_millis(300), exit.clone());
+        let handle = hm.handle();
+
+        assert!(*handle.read().unwrap() == HealthState::Unhealthy);
+
+        // Send more slots than out_tx capacity (1) to verify non-blocking try_send.
+        in_tx.send(1).unwrap();
+        in_tx.send(2).unwrap();
+        in_tx.send(3).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && *handle.read().unwrap() != HealthState::Healthy {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(*handle.read().unwrap() == HealthState::Healthy);
+
+        // Stops receiving slots -> reverts to Unhealthy after threshold.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && *handle.read().unwrap() != HealthState::Unhealthy {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(*handle.read().unwrap() == HealthState::Unhealthy);
+
+        exit.store(true, Ordering::Relaxed);
+        drop(in_tx);
+        hm.join().unwrap();
     }
 }

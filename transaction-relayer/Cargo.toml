@@ -1,12 +1,16 @@
 [package]
 name = "haqq-partner-relayer"
-description = "HAQQ partner transaction router relayer"
+description = "HAQQ partner transaction router relayer (Agave)"
 version = { workspace = true }
 authors = { workspace = true }
 homepage = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
 publish = false
+
+[[bin]]
+name = "haqq-partner-relayer-agave"
+path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }

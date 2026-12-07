@@ -5,9 +5,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 mkdir -p config/keys config/solana
+umask 077
 
 if [[ ! -f config/partner-router.env ]]; then
   cp config/partner-router.env.example config/partner-router.env
+  chmod 600 config/partner-router.env
   echo "created config/partner-router.env"
 fi
 

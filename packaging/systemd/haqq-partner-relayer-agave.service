@@ -1,0 +1,26 @@
+[Unit]
+Description=HAQQ Partner Relayer (Agave)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=solana
+Group=solana
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=45
+LimitNOFILE=1048576
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Environment=RUST_LOG=info
+EnvironmentFile=/etc/haqq-partner-relayer/partner-router.env
+ExecStart=/usr/local/bin/haqq-partner-relayer-agave \
+  --keypair-path=/etc/haqq-partner-relayer/solana/id.json \
+  --signing-key-pem-path=/etc/haqq-partner-relayer/keys/signing-private.pem \
+  --verifying-key-pem-path=/etc/haqq-partner-relayer/keys/signing-public.pem
+
+[Install]
+WantedBy=multi-user.target

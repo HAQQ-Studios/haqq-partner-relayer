@@ -4,10 +4,6 @@ pub mod auth {
     tonic::include_proto!("auth");
 }
 
-pub mod block {
-    tonic::include_proto!("block");
-}
-
 pub mod block_engine {
     tonic::include_proto!("block_engine");
 }
@@ -22,10 +18,6 @@ pub mod packet {
 
 pub mod relayer {
     tonic::include_proto!("relayer");
-}
-
-pub mod searcher {
-    tonic::include_proto!("searcher");
 }
 
 pub mod shared {

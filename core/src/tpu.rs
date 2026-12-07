@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     net::UdpSocket,
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
@@ -19,7 +20,10 @@ use solana_message::v1::MAX_TRANSACTION_SIZE;
 use solana_pubkey::Pubkey;
 use solana_streamer::{
     nonblocking::swqos::SwQosConfig,
-    quic::{spawn_stake_weighted_qos_server, QuicStreamerConfig, SpawnServerResult},
+    quic::{
+        default_num_tpu_transaction_receive_threads, spawn_stake_weighted_qos_server,
+        QuicStreamerConfig, SpawnServerResult,
+    },
     streamer::StakedNodes,
 };
 use tokio_util::sync::CancellationToken;
@@ -29,8 +33,6 @@ use crate::{
     staked_nodes_updater_service::StakedNodesUpdaterService, BankingPacketBatch,
 };
 
-// allow multiple connections for NAT and any open/close overlap
-pub const MAX_QUIC_CONNECTIONS_PER_IP: usize = 8;
 pub const MAX_CONNECTIONS_PER_IPADDR_PER_MIN: u64 = 64;
 
 #[derive(Debug)]
@@ -63,7 +65,10 @@ impl Tpu {
             transactions_forwards_quic_sockets,
         } = sockets;
 
-        let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
+        let staked_nodes = Arc::new(RwLock::new(StakedNodes::new(
+            Arc::new(HashMap::new()),
+            staked_nodes_overrides.clone(),
+        )));
         let staked_nodes_updater_service = StakedNodesUpdaterService::new(
             exit.clone(),
             rpc_load_balancer.clone(),
@@ -98,6 +103,8 @@ impl Tpu {
         // validator's TPU. The streamer's default is the legacy 1232-byte packet size.
         let quic_streamer_config = QuicStreamerConfig {
             max_connections_per_ipaddr_per_min: MAX_CONNECTIONS_PER_IPADDR_PER_MIN,
+            num_threads: NonZeroUsize::new(default_num_tpu_transaction_receive_threads())
+                .expect("non-zero QUIC threads"),
             stream_receive_window_size: MAX_TRANSACTION_SIZE as u32,
             max_stream_data_bytes: MAX_TRANSACTION_SIZE as u32,
             ..QuicStreamerConfig::default()
@@ -146,7 +153,8 @@ impl Tpu {
 
         let fetch_stage = FetchStage::new(tpu_forwards_receiver, tpu_sender, exit.clone());
 
-        let (verified_sender, verified_receiver) = crossbeam_channel::unbounded();
+        let (verified_sender, verified_receiver) =
+            crossbeam_channel::bounded(Tpu::TPU_QUEUE_CAPACITY);
         let sigverify_stage = SigVerifyStage::new(tpu_receiver, verified_sender, exit.clone());
 
         (

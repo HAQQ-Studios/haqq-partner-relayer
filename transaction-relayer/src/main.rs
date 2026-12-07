@@ -23,7 +23,7 @@ use jito_block_engine::block_engine::{
     BlockEngineConfig, BlockEngineRelayerHandler, UpstreamProtocol,
 };
 use jito_core::{
-    graceful_panic,
+    graceful_panic, redact_url, sanitize_error_message,
     tpu::{Tpu, TpuSockets},
 };
 use jito_protos::{
@@ -57,45 +57,28 @@ use tonic::transport::Server;
 static GLOBAL: Jemalloc = Jemalloc;
 
 #[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None)]
+#[clap(name = "haqq-partner-relayer-agave", author, version, about, long_about = None)]
 struct Args {
-    /// DEPRECATED, will be removed in a future release.
-    #[deprecated(since = "0.1.8", note = "UDP TPU disabled")]
-    #[arg(long, env, default_value_t = 0)]
-    tpu_port: u16,
-
-    /// DEPRECATED, will be removed in a future release.
-    #[deprecated(since = "0.1.8", note = "UDP TPU_FWD disabled")]
-    #[arg(long, env, default_value_t = 0)]
-    tpu_fwd_port: u16,
-
-    /// Port to bind to for tpu quic packets.
-    /// The TPU will bind to all ports in the range of (tpu_quic_port, tpu_quic_port + num_tpu_quic_servers).
-    /// Open firewall ports for this entire range
-    /// Make sure to not overlap any tpu forward ports with the normal tpu ports.
-    /// Note: get_tpu_configs will return ths port - 6 to validators to match old UDP TPU definition.
+    /// Port to bind to for TPU QUIC packets (binds tpu_quic_port..tpu_quic_port + num_tpu_quic_servers).
+    /// Note: get_tpu_configs returns this port - 6 to validators to match the legacy UDP TPU offset.
     #[arg(long, env, default_value_t = 11_228)]
     tpu_quic_port: u16,
 
-    /// Number of tpu quic servers to spawn.
+    /// Number of TPU QUIC servers to spawn.
     #[arg(long, env, default_value_t = 1)]
     num_tpu_quic_servers: u16,
 
-    /// Port to bind to for tpu quic fwd packets.
-    /// Make sure to set this to at least (num_tpu_fwd_quic_servers + 6) higher than tpu_fwd_quic_port,
-    /// to avoid overlap any tpu forward ports with the normal tpu ports.
-    /// TPU_FWD will bind to all ports in the range of (tpu_fwd_quic_port, tpu_fwd_quic_port + num_tpu_fwd_quic_servers).
-    /// Open firewall ports for this entire range
-    /// Note: get_tpu_configs will return ths port - 6 to validators to match old UDP TPU definition.
+    /// Port to bind to for TPU forward QUIC packets (must not overlap the tpu_quic_port range).
+    /// Note: get_tpu_configs returns this port - 6 to validators to match the legacy UDP TPU offset.
     #[arg(long, env, default_value_t = 11_229)]
     tpu_quic_fwd_port: u16,
 
-    /// Number of tpu fwd quic servers to spawn.
+    /// Number of TPU forward QUIC servers to spawn.
     #[arg(long, env, default_value_t = 1)]
     num_tpu_fwd_quic_servers: u16,
 
     /// Bind IP address for GRPC server
-    #[arg(long, env, default_value_t = IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)))]
+    #[arg(long, env, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     grpc_bind_ip: IpAddr,
 
     /// Bind port address for GRPC server
@@ -132,13 +115,11 @@ struct Args {
     #[arg(long, env, default_value_t = 30)]
     packet_delay_ms: u32,
 
-    /// Address for Jito Block Engine.
-    /// See https://jito-labs.gitbook.io/mev/searcher-resources/block-engine#connection-details
+    /// Legacy alias for `--partner-router-url`.
     #[arg(long, env)]
     block_engine_url: Option<String>,
 
-    /// Manual override for authentication service address of the block-engine.
-    /// Defaults to `--block-engine-url`
+    /// Legacy alias for `--partner-router-auth-service-url`.
     #[arg(long, env)]
     block_engine_auth_service_url: Option<String>,
 
@@ -153,12 +134,20 @@ struct Args {
     #[arg(long, env = "PARTNER_ROUTER_AUTH_SERVICE_URL")]
     partner_router_auth_service_url: Option<String>,
 
-    /// Upstream partner-router packet protocol.
-    /// Defaults to haqq when PARTNER_ROUTER_URL is used, otherwise block-engine.
+    /// Upstream partner-router protocol (defaults to `block-engine`).
     #[arg(long, env = "PARTNER_ROUTER_PROTOCOL")]
     partner_router_protocol: Option<PartnerRouterProtocol>,
 
-    /// Optional revenue-sharing address attached to packets sent with the HAQQ protocol.
+    /// Forward all non-vote, non-OFAC transactions to the partner router so it can filter locally.
+    #[arg(
+        long,
+        env = "PARTNER_ROUTER_FORWARD_ALL",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    partner_router_forward_all: bool,
+
+    /// Optional revenue-sharing address attached to outbound partner-router packets.
     #[arg(long, env = "REVSHARE_ADDRESS")]
     revshare_address: Option<String>,
 
@@ -169,7 +158,7 @@ struct Args {
     /// Validators allowed to authenticate and connect to the relayer, comma separated.
     /// If null then all validators on the leader schedule shall be permitted.
     #[arg(long, env, value_delimiter = ',')]
-    allowed_validators: Option<Vec<Pubkey>>,
+    allowed_validators: Option<Vec<String>>,
 
     /// The private key used to sign tokens by this server.
     #[arg(long, env)]
@@ -179,33 +168,25 @@ struct Args {
     #[arg(long, env)]
     verifying_key_pem_path: PathBuf,
 
-    /// Specifies how long access_tokens are valid for, expressed in seconds.
+    /// Access token TTL in seconds.
     #[arg(long, env, default_value_t = 1_800)]
     access_token_ttl_secs: u64,
 
-    /// Specifies how long access_tokens are valid for, expressed in seconds.
+    /// Refresh token TTL in seconds.
     #[arg(long, env, default_value_t = 180_000)]
     refresh_token_ttl_secs: u64,
 
-    /// Specifies how long challenges are valid for, expressed in seconds.
+    /// Auth challenge TTL in seconds.
     #[arg(long, env, default_value_t = 1_800)]
     challenge_ttl_secs: u64,
 
-    /// The interval at which challenges are checked for expiration.
+    /// Challenge expiration sweep interval in seconds.
     #[arg(long, env, default_value_t = 180)]
     challenge_expiration_sleep_interval_secs: u64,
 
-    /// How long it takes to miss a slot for the system to be considered unhealthy
+    /// Seconds without a new slot before the relayer marks itself unhealthy.
     #[arg(long, env, default_value_t = 10)]
     missing_slot_unhealthy_secs: u64,
-
-    /// DEPRECATED. Solana cluster name (mainnet-beta, testnet, devnet, ...)
-    #[arg(long, env)]
-    cluster: Option<String>,
-
-    /// DEPRECATED. Region (amsterdam, dallas, frankfurt, ...)
-    #[arg(long, env)]
-    region: Option<String>,
 
     /// Accounts of interest cache TTL. Note this must play nicely with the refresh period that
     /// block engine uses to send full updates.
@@ -222,8 +203,8 @@ struct Args {
 
     /// Space-separated addresses to drop transactions for OFAC
     /// If any transaction mentions these addresses, the transaction will be dropped.
-    #[arg(long, env, value_delimiter = ' ', value_parser = Pubkey::from_str)]
-    ofac_addresses: Option<Vec<Pubkey>>,
+    #[arg(long, env, value_delimiter = ' ')]
+    ofac_addresses: Vec<String>,
 
     /// Webserver bind address that exposes diagnostic information
     #[arg(long, env, default_value_t = SocketAddr::from_str("127.0.0.1:11227").unwrap())]
@@ -233,7 +214,7 @@ struct Args {
     #[arg(long, env, default_value_t = 500)]
     max_unstaked_quic_connections: usize,
 
-    /// Max unstaked connections for the QUIC server
+    /// Max staked connections for the QUIC server
     #[arg(long, env, default_value_t = 2000)]
     max_staked_quic_connections: usize,
 
@@ -251,12 +232,8 @@ struct Args {
     #[arg(long, env, default_value_t = false)]
     forward_all: bool,
 
-    /// Staked Nodes Overrides Path
-    /// Provide path to a yaml file with custom overrides for stakes of specific
-    ///  identities. Overriding the amount of stake this validator considers as valid
-    ///  for other peers in network. The stake amount is used for calculating the
-    ///  number of QUIC streams permitted from the peer and vote packet sender stage.
-    ///  Format of the file: `staked_map_id: {<pubkey>: <SOL stake amount>}
+    /// YAML file overriding peer stake for QUIC SWQoS:
+    /// `staked_map_id: {<pubkey>: <stake in lamports>}`
     #[arg(long, env)]
     staked_nodes_overrides: Option<PathBuf>,
 
@@ -278,7 +255,9 @@ struct StakedNodesOverrides {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum PartnerRouterProtocol {
+    #[value(name = "block-engine", alias = "block_engine")]
     BlockEngine,
+    #[value(name = "haqq")]
     Haqq,
 }
 
@@ -291,14 +270,22 @@ impl From<PartnerRouterProtocol> for UpstreamProtocol {
     }
 }
 
-#[derive(Debug)]
-struct Sockets {
-    tpu_sockets: TpuSockets,
-}
-
-fn get_sockets(args: &Args) -> Sockets {
+fn get_sockets(args: &Args) -> TpuSockets {
+    assert!(
+        args.num_tpu_quic_servers > 0,
+        "num_tpu_quic_servers must be > 0"
+    );
+    assert!(
+        args.num_tpu_fwd_quic_servers > 0,
+        "num_tpu_fwd_quic_servers must be > 0"
+    );
     assert!(args.num_tpu_quic_servers < u16::MAX);
     assert!(args.num_tpu_fwd_quic_servers < u16::MAX);
+    assert!(args.tpu_quic_port >= 6, "tpu_quic_port must be >= 6");
+    assert!(
+        args.tpu_quic_fwd_port >= 6,
+        "tpu_quic_fwd_port must be >= 6"
+    );
 
     let tpu_ports = Range {
         start: args.tpu_quic_port,
@@ -350,12 +337,21 @@ fn get_sockets(args: &Args) -> Sockets {
     assert_eq!(tpu_ports.collect::<Vec<_>>(), tpu_p);
     assert_eq!(tpu_fwd_ports.collect::<Vec<_>>(), tpu_fwd_p);
 
-    Sockets {
-        tpu_sockets: TpuSockets {
-            transactions_quic_sockets: tpu_quic_sockets,
-            transactions_forwards_quic_sockets: tpu_fwd_quic_sockets,
-        },
+    TpuSockets {
+        transactions_quic_sockets: tpu_quic_sockets,
+        transactions_forwards_quic_sockets: tpu_fwd_quic_sockets,
     }
+}
+
+fn normalize_optional_value(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
 }
 
 fn main() {
@@ -368,18 +364,98 @@ fn main() {
         .init();
 
     let args: Args = Args::parse();
-    info!("args: {:?}", args);
+    let rpc_servers: Vec<String> = args
+        .rpc_servers
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .map(str::to_string)
+        .collect();
+    let websocket_servers: Vec<String> = args
+        .websocket_servers
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .map(str::to_string)
+        .collect();
 
-    // Warn about deprecated args
-    if args.cluster.is_some() {
-        warn!("--cluster arg is deprecated and may be removed in the next release.")
-    }
-    if args.region.is_some() {
-        warn!("--region arg is deprecated and may be removed in the next release.")
+    info!(
+        "starting haqq-partner-relayer-agave: tpu={}:{} (+{}), tpu_fwd={} (+{}), grpc={}:{}, \
+         web={}, delay_ms={}, router_forward_all={}, validator_forward_all={}, \
+         rpc={:?}, ws={:?}",
+        args.public_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "auto".to_string()),
+        args.tpu_quic_port,
+        args.num_tpu_quic_servers,
+        args.tpu_quic_fwd_port,
+        args.num_tpu_fwd_quic_servers,
+        args.grpc_bind_ip,
+        args.grpc_bind_port,
+        args.webserver_bind_addr,
+        args.packet_delay_ms,
+        args.partner_router_forward_all,
+        args.forward_all,
+        rpc_servers
+            .iter()
+            .map(|u| redact_url(u))
+            .collect::<Vec<_>>(),
+        websocket_servers
+            .iter()
+            .map(|u| redact_url(u))
+            .collect::<Vec<_>>(),
+    );
+
+    assert!(
+        !rpc_servers.is_empty(),
+        "at least one rpc server must be configured"
+    );
+    assert_eq!(
+        rpc_servers.len(),
+        websocket_servers.len(),
+        "number of rpc servers must match number of websocket servers"
+    );
+    assert!(
+        args.validator_packet_batch_size > 0,
+        "validator_packet_batch_size must be > 0"
+    );
+    assert!(
+        args.missing_slot_unhealthy_secs > 0,
+        "missing_slot_unhealthy_secs must be > 0"
+    );
+    assert!(
+        args.packet_delay_ms <= 500,
+        "packet_delay_ms ({}) must be <= 500",
+        args.packet_delay_ms
+    );
+    assert!(
+        args.heartbeat_tick_time > 0,
+        "heartbeat_tick_time must be > 0"
+    );
+    assert!(
+        args.challenge_expiration_sleep_interval_secs > 0,
+        "challenge_expiration_sleep_interval_secs must be > 0"
+    );
+    assert!(
+        args.access_token_ttl_secs > 0
+            && args.refresh_token_ttl_secs > 0
+            && args.challenge_ttl_secs > 0,
+        "token and challenge TTLs must be > 0"
+    );
+    assert!(
+        args.aoi_cache_ttl_secs > 0,
+        "aoi_cache_ttl_secs must be > 0"
+    );
+    assert!(
+        args.slot_lookahead > 0 && args.slot_lookahead <= 1_000,
+        "slot_lookahead must be in 1..=1000"
+    );
+    let revshare_address = normalize_optional_value(args.revshare_address.clone());
+    if let Some(addr) = revshare_address.as_deref() {
+        Pubkey::from_str(addr)
+            .expect("--revshare-address must be a valid Solana pubkey when provided");
     }
 
-    let public_ip = if args.public_ip.is_some() {
-        args.public_ip.unwrap()
+    let public_ip = if let Some(ip) = args.public_ip {
+        ip
     } else {
         let entrypoint = solana_net_utils::parse_host_port(args.entrypoint_address.as_str())
             .expect("parse entrypoint");
@@ -403,8 +479,8 @@ fn main() {
         public_ip
     );
     assert!(
-        !public_ip.is_loopback(),
-        "Your public IP can't be the loopback interface"
+        !public_ip.is_loopback() && !public_ip.is_unspecified(),
+        "Your public IP can't be loopback or unspecified (0.0.0.0)"
     );
 
     // Supporting IPV6 addresses is a DOS vector since they are cheap and there's a much larger amount of them.
@@ -412,15 +488,13 @@ fn main() {
     // challenge requests.
     assert!(args.grpc_bind_ip.is_ipv4(), "must bind to IPv4 address");
 
-    let sockets = get_sockets(&args);
-    let tpu_quic_ports: Vec<u16> = sockets
-        .tpu_sockets
+    let tpu_sockets = get_sockets(&args);
+    let tpu_quic_ports: Vec<u16> = tpu_sockets
         .transactions_quic_sockets
         .iter()
         .map(|s| s.local_addr().unwrap().port())
         .collect();
-    let tpu_quic_fwd_ports: Vec<u16> = sockets
-        .tpu_sockets
+    let tpu_quic_fwd_ports: Vec<u16> = tpu_sockets
         .transactions_forwards_quic_sockets
         .iter()
         .map(|s| s.local_addr().unwrap().port())
@@ -453,47 +527,36 @@ fn main() {
     ));
     info!("Relayer started with pubkey: {}", keypair.pubkey());
 
-    let major: String = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
-    let minor: String = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
-    let patch: String = env!("CARGO_PKG_VERSION_PATCH").parse().unwrap();
+    let exit = graceful_panic();
 
-    datapoint_info!(
-        "relayer-info",
-        ("mempool_enabled", !args.disable_mempool, bool),
-        ("version", format!("{}.{}.{}", major, minor, patch), String),
-    );
-
-    let exit = graceful_panic(None);
-
-    assert_eq!(
-        args.rpc_servers.len(),
-        args.websocket_servers.len(),
-        "number of rpc servers must match number of websocket servers"
-    );
-
-    let servers: Vec<(String, String)> = args
-        .rpc_servers
-        .into_iter()
-        .zip(args.websocket_servers)
-        .collect();
+    let servers: Vec<(String, String)> = rpc_servers.into_iter().zip(websocket_servers).collect();
 
     let ofac_addresses: HashSet<Pubkey> = args
         .ofac_addresses
-        .map(|a| a.into_iter().collect())
-        .unwrap_or_default();
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .map(|addr| {
+            Pubkey::from_str(addr)
+                .unwrap_or_else(|e| panic!("invalid pubkey '{addr}' in OFAC_ADDRESSES: {e}"))
+        })
+        .collect();
     info!("ofac addresses: {:?}", ofac_addresses);
 
     let (rpc_load_balancer, slot_receiver) = LoadBalancer::new(&servers, &exit);
     let rpc_load_balancer = Arc::new(rpc_load_balancer);
 
-    // Lookup table refresher
+    // Lookup table refresher (auto-enabled when OFAC addresses are configured so v0 ALT accounts are checked)
     let address_lookup_table_cache: Arc<DashMap<Pubkey, AddressLookupTableAccount>> =
         Arc::new(DashMap::new());
-    let lookup_table_refresher = if args.enable_lookup_table_refresh {
+    let enable_alt_refresh = args.enable_lookup_table_refresh || !ofac_addresses.is_empty();
+    if !args.enable_lookup_table_refresh && !ofac_addresses.is_empty() {
+        info!("OFAC addresses configured; automatically enabling lookup table refresh");
+    }
+    let lookup_table_refresher = if enable_alt_refresh {
         Some(start_lookup_table_refresher(
             &rpc_load_balancer,
             &address_lookup_table_cache,
-            Duration::from_secs(args.lookup_table_refresh_secs),
+            Duration::from_secs(args.lookup_table_refresh_secs.max(1)),
             &exit,
         ))
     } else {
@@ -524,7 +587,7 @@ fn main() {
         })
         .collect();
     let (tpu, verified_receiver) = Tpu::new(
-        sockets.tpu_sockets,
+        tpu_sockets,
         &exit,
         &keypair,
         &rpc_load_balancer,
@@ -545,43 +608,15 @@ fn main() {
     let (block_engine_sender, block_engine_receiver) =
         channel(haqq_partner_relayer::forwarder::BLOCK_ENGINE_FORWARDER_QUEUE_CAPACITY);
 
-    let forward_and_delay_threads = start_forward_and_delay_thread(
-        verified_receiver,
-        delay_packet_sender,
-        args.packet_delay_ms,
-        block_engine_sender,
-        1,
-        args.disable_mempool,
-        &exit,
-    );
-
     let is_connected_to_block_engine = Arc::new(AtomicBool::new(false));
-    let using_partner_router = args.partner_router_url.is_some();
-    let upstream_router_url = args.partner_router_url.or(args.block_engine_url);
-    let upstream_auth_service_url = args
-        .partner_router_auth_service_url
-        .or(args.block_engine_auth_service_url);
+    let upstream_router_url = normalize_optional_value(args.partner_router_url)
+        .or_else(|| normalize_optional_value(args.block_engine_url));
+    let upstream_auth_service_url = normalize_optional_value(args.partner_router_auth_service_url)
+        .or_else(|| normalize_optional_value(args.block_engine_auth_service_url));
     let upstream_protocol = args
         .partner_router_protocol
         .map(UpstreamProtocol::from)
-        .unwrap_or(if using_partner_router {
-            UpstreamProtocol::Haqq
-        } else {
-            UpstreamProtocol::BlockEngine
-        });
-    let revshare_address = args
-        .revshare_address
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    if let Some(revshare_address) = revshare_address.as_deref() {
-        Pubkey::from_str(revshare_address)
-            .expect("--revshare-address must be a valid Solana pubkey when provided");
-    }
-    if upstream_protocol != UpstreamProtocol::Haqq && revshare_address.is_some() {
-        warn!("--revshare-address is set but only used with PARTNER_ROUTER_PROTOCOL=haqq");
-    }
+        .unwrap_or(UpstreamProtocol::BlockEngine);
     let block_engine_config = if !args.disable_mempool && upstream_router_url.is_some() {
         let block_engine_url = upstream_router_url.unwrap();
         let auth_service_url = upstream_auth_service_url.unwrap_or(block_engine_url.clone());
@@ -590,11 +625,31 @@ fn main() {
             auth_service_url,
             protocol: upstream_protocol,
             revshare_address,
-            forward_all: args.forward_all,
+            forward_all: args.partner_router_forward_all,
         })
     } else {
+        if !args.disable_mempool {
+            warn!("neither PARTNER_ROUTER_URL nor BLOCK_ENGINE_URL is set; outbound partner-router forwarding is disabled");
+        }
         None
     };
+
+    let mempool_enabled = block_engine_config.is_some();
+    datapoint_info!(
+        "relayer-info",
+        ("mempool_enabled", mempool_enabled, bool),
+        ("version", env!("CARGO_PKG_VERSION"), String),
+    );
+
+    let forward_and_delay_thread = start_forward_and_delay_thread(
+        verified_receiver,
+        delay_packet_sender,
+        args.packet_delay_ms,
+        block_engine_sender,
+        !mempool_enabled,
+        &exit,
+    );
+
     let block_engine_forwarder = BlockEngineRelayerHandler::new(
         block_engine_config,
         block_engine_receiver,
@@ -657,25 +712,41 @@ fn main() {
         key: PKey::public_key_from_pem(&key).unwrap(),
     });
 
-    let validator_store = match args.allowed_validators {
-        Some(pubkeys) => ValidatorStore::UserDefined(HashSet::from_iter(pubkeys)),
+    let allowed_validators: Option<HashSet<Pubkey>> = args.allowed_validators.and_then(|list| {
+        let parsed: HashSet<Pubkey> = list
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|addr| {
+                Pubkey::from_str(addr).unwrap_or_else(|e| {
+                    panic!("invalid pubkey '{addr}' in ALLOWED_VALIDATORS: {e}")
+                })
+            })
+            .collect();
+        (!parsed.is_empty()).then_some(parsed)
+    });
+    let validator_store = match allowed_validators {
+        Some(pubkeys) => ValidatorStore::UserDefined(pubkeys),
         None => ValidatorStore::LeaderSchedule(leader_cache.handle()),
     };
 
     let relayer_state = Arc::new(RelayerState::new(
         health_manager.handle(),
         &is_connected_to_block_engine,
+        mempool_enabled,
         relayer_svc.handle(),
     ));
 
     let rt = Builder::new_multi_thread().enable_all().build().unwrap();
     rt.spawn({
         let relayer_state = relayer_state.clone();
+        let web_exit = exit.clone();
         start_relayer_web_server(
             relayer_state,
             args.webserver_bind_addr,
             MAX_BUFFERED_REQUESTS,
             REQUESTS_PER_SECOND,
+            web_exit,
         )
     });
 
@@ -711,9 +782,7 @@ fn main() {
     tpu.join().unwrap();
     health_manager.join().unwrap();
     leader_cache.join().unwrap();
-    for t in forward_and_delay_threads {
-        t.join().unwrap();
-    }
+    forward_and_delay_thread.join().unwrap();
     if let Some(lookup_table_refresher) = lookup_table_refresher {
         lookup_table_refresher.join().unwrap();
     }
@@ -738,12 +807,19 @@ pub async fn shutdown_signal(exit: Arc<AtomicBool>) {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
+    let exit_flag = exit.clone();
+    let exit_watch = async move {
+        while !exit_flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        _ = ctrl_c => { warn!("SIGINT received, starting graceful shutdown"); },
+        _ = terminate => { warn!("SIGTERM received, starting graceful shutdown"); },
+        _ = exit_watch => { warn!("exit flag set, starting graceful shutdown"); },
     }
     exit.store(true, Ordering::Relaxed);
-    warn!("signal received, starting graceful shutdown");
 }
 
 enum ValidatorStore {
@@ -779,15 +855,18 @@ fn start_lookup_table_refresher(
         .spawn(move || {
             // seed lookup table
             if let Err(e) = refresh_address_lookup_table(&rpc_load_balancer, &lookup_table) {
-                error!("error refreshing address lookup table: {e:?}");
+                error!(
+                    "error refreshing address lookup table: {}",
+                    sanitize_error_message(&e.to_string())
+                );
             }
 
-            let tick_receiver = tick(Duration::from_secs(1));
+            let tick_receiver = tick(Duration::from_millis(100));
             let mut last_refresh = Instant::now();
 
             while !exit.load(Ordering::Relaxed) {
                 let _ = tick_receiver.recv();
-                if last_refresh.elapsed() < refresh_duration {
+                if exit.load(Ordering::Relaxed) || last_refresh.elapsed() < refresh_duration {
                     continue;
                 }
 
@@ -805,12 +884,13 @@ fn start_lookup_table_refresher(
                         );
                     }
                     Err(e) => {
+                        let clean = sanitize_error_message(&e.to_string());
                         datapoint_error!(
                             "lookup_table_refresher-error",
                             ("count", 1, i64),
                             ("lookup_table_size", lookup_table.len(), i64),
                             ("updated_elapsed_us", updated_elapsed, i64),
-                            ("error", e.to_string(), String),
+                            ("error", clean, String),
                         );
                     }
                 }
@@ -860,4 +940,51 @@ fn refresh_address_lookup_table(
     lookup_table.retain(|pubkey, _| new_pubkeys.contains(pubkey));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_defaults_and_partner_router_forward_all_override() {
+        let args = Args::try_parse_from([
+            "haqq-partner-relayer",
+            "--keypair-path",
+            "id.json",
+            "--signing-key-pem-path",
+            "priv.pem",
+            "--verifying-key-pem-path",
+            "pub.pem",
+        ])
+        .unwrap();
+        assert_eq!(args.packet_delay_ms, 30);
+        assert!(args.partner_router_forward_all);
+        assert!(!args.forward_all);
+        assert!(!args.enable_lookup_table_refresh);
+        assert_eq!(args.webserver_bind_addr.to_string(), "127.0.0.1:11227");
+
+        let overridden = Args::try_parse_from([
+            "haqq-partner-relayer",
+            "--keypair-path",
+            "id.json",
+            "--signing-key-pem-path",
+            "priv.pem",
+            "--verifying-key-pem-path",
+            "pub.pem",
+            "--partner-router-forward-all=false",
+            "--ofac-addresses",
+            "",
+            "--allowed-validators",
+            "",
+        ])
+        .unwrap();
+        assert!(!overridden.partner_router_forward_all);
+        assert!(overridden
+            .ofac_addresses
+            .iter()
+            .flat_map(|s| s.split_whitespace())
+            .next()
+            .is_none());
+    }
 }

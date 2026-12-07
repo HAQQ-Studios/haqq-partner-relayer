@@ -1,16 +1,13 @@
-version: "3.8"
 services:
-  transaction_relayer:
-    image: ${ORG:-haqq}/haqq-partner-relayer:${TAG:-local}
-    container_name: haqq-partner-relayer
+  haqq-partner-relayer-agave:
+    image: ${ORG:-haqq}/haqq-partner-relayer-agave:${TAG:-local}
+    container_name: haqq-partner-relayer-agave
     build:
       context: .
       dockerfile: Dockerfile
-      target: haqq-partner-relayer
     env_file:
       - ./config/partner-router.env
     environment:
-      - RUST_LOG=${RUST_LOG:-info}
       - KEYPAIR_PATH=/etc/solana/id.json
       - SIGNING_KEY_PEM_PATH=/etc/keys/signing-private.pem
       - VERIFYING_KEY_PEM_PATH=/etc/keys/signing-public.pem

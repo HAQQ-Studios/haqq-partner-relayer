@@ -1,6 +1,6 @@
 [package]
 name = "jito-protos"
-description = "Jito relayer protobuf code"
+description = "Partner relayer protobuf definitions"
 version = { workspace = true }
 authors = { workspace = true }
 homepage = { workspace = true }
@@ -9,7 +9,6 @@ license = { workspace = true }
 publish = false
 
 [dependencies]
-bytes = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 solana-perf = { workspace = true }

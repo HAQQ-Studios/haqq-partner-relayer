@@ -1,5 +1,5 @@
 /target
-/docker-output
+/dist
 
 # Local runtime secrets created by scripts/init-partner-router-config.sh
 /config/partner-router.env

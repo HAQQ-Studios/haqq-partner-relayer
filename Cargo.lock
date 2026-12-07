@@ -2400,6 +2400,7 @@ dependencies = [
  "solana-metrics",
  "solana-perf",
  "solana-pubkey 4.3.0",
+ "solana-signature",
  "solana-signer",
  "solana-transaction",
  "thiserror 1.0.69",
@@ -2442,7 +2443,6 @@ dependencies = [
 name = "jito-protos"
 version = "0.4.2"
 dependencies = [
- "bytes",
  "prost",
  "prost-types",
  "protobuf-src",
@@ -2475,7 +2475,6 @@ dependencies = [
  "solana-metrics",
  "solana-pubkey 4.3.0",
  "solana-signature",
- "solana-transaction",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
